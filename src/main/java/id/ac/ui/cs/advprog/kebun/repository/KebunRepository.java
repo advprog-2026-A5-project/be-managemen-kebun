@@ -1,57 +1,128 @@
 package id.ac.ui.cs.advprog.kebun.repository;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import id.ac.ui.cs.advprog.kebun.model.Kebun;
-import org.locationtech.jts.geom.Polygon;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
 
+import java.io.UncheckedIOException;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
 
-public interface KebunRepository {
-    void acquireGlobalWriteLock();
+@Repository
+public class KebunRepository {
 
-    boolean existsByCode(String code);
+    // Any constant works, as long as nothing else in this database uses the same key.
+    private static final long KEBUN_LOCK_KEY = 20260504L;
 
-    boolean existsIntersecting(Polygon polygon);
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper objectMapper;
 
-    boolean existsIntersectingExcludingCode(Polygon polygon, String excludedCode);
+    public KebunRepository(JdbcTemplate jdbc, ObjectMapper objectMapper) {
+        this.jdbc = jdbc;
+        this.objectMapper = objectMapper;
+    }
 
-    Kebun create(Kebun kebun);
+    /** Blocks other writers until the current transaction ends. */
+    public void lockForWrite() {
+        jdbc.query("SELECT pg_advisory_xact_lock(?)", rs -> { }, KEBUN_LOCK_KEY);
+    }
 
-    Kebun update(Kebun kebun);
+    public Optional<Kebun> findByCode(String code) {
+        return jdbc.query("SELECT * FROM kebun WHERE code = ?", this::mapKebun, code)
+                .stream().findFirst();
+    }
 
-    Optional<Kebun> findByCode(String code);
+    public List<Kebun> search(String name, String code) {
+        return jdbc.query("""
+                SELECT * FROM kebun
+                WHERE name ILIKE ? AND code ILIKE ?
+                ORDER BY code
+                """, this::mapKebun, "%" + name + "%", "%" + code + "%");
+    }
 
-    List<Kebun> findByNameContainingIgnoreCase(String name);
+    public List<Kebun> findAllExcept(String code) {
+        return jdbc.query("SELECT * FROM kebun WHERE code <> ?", this::mapKebun, code);
+    }
 
-    List<Kebun> findByNameAndCodeContainingIgnoreCase(String name, String code);
+    public void insert(Kebun kebun) {
+        jdbc.update("INSERT INTO kebun (code, name, luas, coordinates_json) VALUES (?, ?, ?, ?)",
+                kebun.code(), kebun.name(), kebun.luas(), toJson(kebun.coordinates()));
+    }
 
-    boolean existsActiveMandorByKebunCode(String code);
+    public void update(Kebun kebun) {
+        jdbc.update("UPDATE kebun SET name = ?, luas = ?, coordinates_json = ? WHERE code = ?",
+                kebun.name(), kebun.luas(), toJson(kebun.coordinates()), kebun.code());
+    }
 
-    void assignMandor(String kebunCode, String mandorId);
+    public void delete(String code) {
+        jdbc.update("DELETE FROM kebun WHERE code = ?", code);
+    }
 
-    void unassignMandor(String kebunCode, String mandorId);
+    public Optional<String> findMandorId(String kebunCode) {
+        return jdbc.queryForList("SELECT mandor_id FROM kebun_mandor WHERE kebun_code = ?", String.class, kebunCode)
+                .stream().findFirst();
+    }
 
-    void unassignMandorFromAnyKebun(String mandorId);
+    public Optional<Kebun> findByMandorId(String mandorId) {
+        return jdbc.query("""
+                SELECT k.* FROM kebun k
+                JOIN kebun_mandor km ON km.kebun_code = k.code
+                WHERE km.mandor_id = ?
+                """, this::mapKebun, mandorId)
+                .stream().findFirst();
+    }
 
-    void unassignAnyMandorFromKebun(String kebunCode);
+    /** One mandor per kebun and one kebun per mandor, so both old links are cleared first. */
+    public void assignMandor(String kebunCode, String mandorId) {
+        jdbc.update("DELETE FROM kebun_mandor WHERE kebun_code = ? OR mandor_id = ?", kebunCode, mandorId);
+        jdbc.update("INSERT INTO kebun_mandor (kebun_code, mandor_id) VALUES (?, ?)", kebunCode, mandorId);
+    }
 
-    boolean isMandorAssignedToKebun(String kebunCode, String mandorId);
+    public List<String> findSupirIds(String kebunCode) {
+        return jdbc.queryForList("SELECT supir_id FROM kebun_supir WHERE kebun_code = ? ORDER BY supir_id",
+                String.class, kebunCode);
+    }
 
-    Optional<String> findMandorIdByKebunCode(String kebunCode);
+    public Optional<Kebun> findBySupirId(String supirId) {
+        return jdbc.query("""
+                SELECT k.* FROM kebun k
+                JOIN kebun_supir ks ON ks.kebun_code = k.code
+                WHERE ks.supir_id = ?
+                """, this::mapKebun, supirId)
+                .stream().findFirst();
+    }
 
-    List<String> findSupirIdsByKebunCode(String kebunCode);
+    /** A kebun can have many supir, but a supir only works at one kebun. */
+    public void assignSupir(String kebunCode, String supirId) {
+        jdbc.update("DELETE FROM kebun_supir WHERE supir_id = ?", supirId);
+        jdbc.update("INSERT INTO kebun_supir (kebun_code, supir_id) VALUES (?, ?)", kebunCode, supirId);
+    }
 
-    void assignSupir(String kebunCode, String supirId);
+    private Kebun mapKebun(ResultSet rs, int rowNum) throws SQLException {
+        return new Kebun(
+                rs.getString("name"),
+                rs.getString("code"),
+                rs.getDouble("luas"),
+                fromJson(rs.getString("coordinates_json")));
+    }
 
-    void unassignSupir(String kebunCode, String supirId);
+    private String toJson(List<Kebun.Point> points) {
+        try {
+            return objectMapper.writeValueAsString(points);
+        } catch (JsonProcessingException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
 
-    void unassignSupirFromAnyKebun(String supirId);
-
-    boolean isSupirAssignedToKebun(String kebunCode, String supirId);
-
-    void deleteByCode(String code);
-
-    Optional<Kebun> findAssignedKebunByMandorId(String mandorId);
-
-    Optional<Kebun> findAssignedKebunBySupirId(String supirId);
+    private List<Kebun.Point> fromJson(String json) {
+        try {
+            return List.of(objectMapper.readValue(json, Kebun.Point[].class));
+        } catch (JsonProcessingException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
 }

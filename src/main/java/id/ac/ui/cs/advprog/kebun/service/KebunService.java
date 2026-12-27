@@ -1,265 +1,164 @@
 package id.ac.ui.cs.advprog.kebun.service;
 
-import id.ac.ui.cs.advprog.kebun.dto.MandorKebunAssignmentResponse;
 import id.ac.ui.cs.advprog.kebun.dto.KebunDetailResponse;
-import id.ac.ui.cs.advprog.kebun.dto.SupirKebunAssignmentResponse;
-import id.ac.ui.cs.advprog.kebun.event.MandorAssignedEvent;
-import id.ac.ui.cs.advprog.kebun.integration.client.PersonnelDirectory;
+import id.ac.ui.cs.advprog.kebun.dto.SupirResponse;
+import id.ac.ui.cs.advprog.kebun.exception.ConflictException;
+import id.ac.ui.cs.advprog.kebun.exception.NotFoundException;
+import id.ac.ui.cs.advprog.kebun.integration.AuthClient;
+import id.ac.ui.cs.advprog.kebun.integration.MandorAssignedEvent;
 import id.ac.ui.cs.advprog.kebun.model.Kebun;
 import id.ac.ui.cs.advprog.kebun.repository.KebunRepository;
-import id.ac.ui.cs.advprog.kebun.validation.OverlapValidator;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.Optional;
-import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Supplier;
 
 @Service
 public class KebunService {
 
-    private static final String ERR_CODE_IMMUTABLE = "Kebun code is immutable and cannot be changed";
-    private static final String ERR_CODE_ALREADY_EXISTS = "Kebun with code already exists: ";
-    private static final String ERR_ACTIVE_MANDOR_DELETE = "Cannot delete kebun with active mandor";
-    private static final String ERR_REPLACEMENT_REQUIRED = "Replacement mandor is required before unassignment";
-    private static final String ERR_REPLACEMENT_SUPIR_REQUIRED = "Replacement kebun is required before unassigning supir";
-    private static final String ERR_MANDOR_ID_REQUIRED = "Mandor ID is required";
-    private static final String ERR_SUPIR_ID_REQUIRED = "Supir ID is required";
-    private static final String ERR_REASSIGN_TO_SAME_KEBUN = "Replacement kebun must be different from current kebun";
-    private static final String ERR_MANDOR_NOT_ASSIGNED_TO_SOURCE = "Mandor is not assigned to the source kebun";
-    private static final String ERR_SUPIR_NOT_ASSIGNED_TO_SOURCE = "Supir is not assigned to the source kebun";
-
     private final KebunRepository kebunRepository;
-    private final OverlapValidator overlapValidator;
-    private final PersonnelDirectory personnelDirectory;
-    private final ApplicationEventPublisher applicationEventPublisher;
-    private final ReentrantLock writeLock = new ReentrantLock(true);
+    private final AuthClient authClient;
+    private final ApplicationEventPublisher events;
 
-    public KebunService(KebunRepository kebunRepository,
-                        OverlapValidator overlapValidator,
-                        PersonnelDirectory personnelDirectory,
-                        ApplicationEventPublisher applicationEventPublisher) {
+    public KebunService(KebunRepository kebunRepository, AuthClient authClient, ApplicationEventPublisher events) {
         this.kebunRepository = kebunRepository;
-        this.overlapValidator = overlapValidator;
-        this.personnelDirectory = personnelDirectory;
-        this.applicationEventPublisher = applicationEventPublisher;
+        this.authClient = authClient;
+        this.events = events;
     }
 
-    @Transactional(isolation = Isolation.SERIALIZABLE)
+    // The lock has to come before the overlap check. Otherwise two requests can both see
+    // an empty area and both insert. Keep the default isolation level here: with SERIALIZABLE
+    // the snapshot is taken before the lock is granted, so the check would read old data.
+    @Transactional
     public Kebun create(Kebun kebun) {
-        return executeWithGlobalWriteLock(() -> {
-            if (kebunRepository.existsByCode(kebun.getCode())) {
-                throw new IllegalStateException(ERR_CODE_ALREADY_EXISTS + kebun.getCode());
-            }
-            overlapValidator.validateNoOverlap(kebun.getCoordinates());
-            return kebunRepository.create(kebun);
-        });
+        kebunRepository.lockForWrite();
+        if (kebunRepository.findByCode(kebun.code()).isPresent()) {
+            throw new ConflictException("Kebun with code already exists: " + kebun.code());
+        }
+        rejectOverlap(kebun);
+        kebunRepository.insert(kebun);
+        return kebun;
     }
 
-    public Optional<Kebun> getByCode(String code) {
-        return kebunRepository.findByCode(code);
+    @Transactional
+    public Kebun update(String code, Kebun kebun) {
+        if (!code.equals(kebun.code())) {
+            throw new IllegalArgumentException("Kebun code is immutable and cannot be changed");
+        }
+        kebunRepository.lockForWrite();
+        getByCode(code);
+        rejectOverlap(kebun);
+        kebunRepository.update(kebun);
+        return kebun;
     }
 
-    public List<Kebun> findByName(String name) {
-        return kebunRepository.findByNameContainingIgnoreCase(name);
-    }
-
-    public List<Kebun> findByFilters(String name, String code) {
-        String safeName = name == null ? "" : name.trim();
-        String safeCode = code == null ? "" : code.trim();
-        return kebunRepository.findByNameAndCodeContainingIgnoreCase(safeName, safeCode);
-    }
-
-    @Transactional(isolation = Isolation.SERIALIZABLE)
-    public Kebun update(String code, Kebun updateRequest) {
-        return executeWithGlobalWriteLock(() -> {
-            Kebun existing = requireKebunByCode(code);
-
-            if (!existing.getCode().equals(updateRequest.getCode())) {
-                throw new IllegalArgumentException(ERR_CODE_IMMUTABLE);
-            }
-
-            overlapValidator.validateNoOverlap(updateRequest.getCoordinates(), existing.getCode());
-            return kebunRepository.update(updateRequest);
-        });
-    }
-
+    @Transactional
     public void delete(String code) {
-        requireKebunByCode(code);
-        if (kebunRepository.existsActiveMandorByKebunCode(code)) {
-            throw new IllegalStateException(ERR_ACTIVE_MANDOR_DELETE);
+        getByCode(code);
+        if (kebunRepository.findMandorId(code).isPresent()) {
+            throw new ConflictException("Cannot delete kebun with active mandor");
         }
-        kebunRepository.deleteByCode(code);
+        kebunRepository.delete(code);
     }
 
-    @Transactional
-    public void assignMandor(String kebunCode, String mandorId) {
-        if (mandorId == null || mandorId.isBlank()) {
-            throw new IllegalArgumentException(ERR_MANDOR_ID_REQUIRED);
-        }
-        String canonicalMandorId = personnelDirectory.requireMandorId(mandorId);
-        requireKebunByCode(kebunCode);
-        kebunRepository.unassignMandorFromAnyKebun(canonicalMandorId);
-        kebunRepository.unassignAnyMandorFromKebun(kebunCode);
-        kebunRepository.assignMandor(kebunCode, canonicalMandorId);
-        applicationEventPublisher.publishEvent(new MandorAssignedEvent(kebunCode, canonicalMandorId));
-    }
-
-    @Transactional
-    public void unassignMandor(String kebunCode, String oldMandorId, String replacementMandorId) {
-        if (replacementMandorId == null || replacementMandorId.isBlank()) {
-            throw new IllegalArgumentException(ERR_REPLACEMENT_REQUIRED);
-        }
-        String canonicalReplacementMandorId = personnelDirectory.requireMandorId(replacementMandorId);
-        requireKebunByCode(kebunCode);
-
-        kebunRepository.unassignMandor(kebunCode, oldMandorId);
-        kebunRepository.unassignMandorFromAnyKebun(canonicalReplacementMandorId);
-        kebunRepository.assignMandor(kebunCode, canonicalReplacementMandorId);
-        applicationEventPublisher.publishEvent(new MandorAssignedEvent(kebunCode, canonicalReplacementMandorId));
-    }
-
-    @Transactional
-    public void reassignMandorToAnotherKebun(String currentKebunCode, String mandorId, String replacementKebunCode) {
-        if (replacementKebunCode == null || replacementKebunCode.isBlank()) {
-            throw new IllegalArgumentException(ERR_REPLACEMENT_REQUIRED);
-        }
-        if (mandorId == null || mandorId.isBlank()) {
-            throw new IllegalArgumentException(ERR_MANDOR_ID_REQUIRED);
-        }
-        requireDifferentKebun(currentKebunCode, replacementKebunCode);
-        String canonicalMandorId = personnelDirectory.requireMandorId(mandorId);
-
-        requireKebunByCode(currentKebunCode);
-        requireKebunByCode(replacementKebunCode);
-        ensureMandorAssignedToSourceKebun(currentKebunCode, canonicalMandorId);
-
-        kebunRepository.unassignMandor(currentKebunCode, canonicalMandorId);
-        kebunRepository.unassignMandorFromAnyKebun(canonicalMandorId);
-        kebunRepository.unassignAnyMandorFromKebun(replacementKebunCode);
-        kebunRepository.assignMandor(replacementKebunCode, canonicalMandorId);
-        applicationEventPublisher.publishEvent(new MandorAssignedEvent(replacementKebunCode, canonicalMandorId));
-    }
-
-    @Transactional
-    public void assignSupir(String kebunCode, String supirId) {
-        if (supirId == null || supirId.isBlank()) {
-            throw new IllegalArgumentException(ERR_SUPIR_ID_REQUIRED);
-        }
-        String canonicalSupirId = personnelDirectory.requireSupirId(supirId);
-        requireKebunByCode(kebunCode);
-        kebunRepository.unassignSupirFromAnyKebun(canonicalSupirId);
-        kebunRepository.assignSupir(kebunCode, canonicalSupirId);
-    }
-
-    @Transactional
-    public void reassignSupirToAnotherKebun(String currentKebunCode, String supirId, String replacementKebunCode) {
-        if (replacementKebunCode == null || replacementKebunCode.isBlank()) {
-            throw new IllegalArgumentException(ERR_REPLACEMENT_SUPIR_REQUIRED);
-        }
-        if (supirId == null || supirId.isBlank()) {
-            throw new IllegalArgumentException(ERR_SUPIR_ID_REQUIRED);
-        }
-        requireDifferentKebun(currentKebunCode, replacementKebunCode);
-        String canonicalSupirId = personnelDirectory.requireSupirId(supirId);
-
-        requireKebunByCode(currentKebunCode);
-        requireKebunByCode(replacementKebunCode);
-        ensureSupirAssignedToSourceKebun(currentKebunCode, canonicalSupirId);
-
-        kebunRepository.unassignSupir(currentKebunCode, canonicalSupirId);
-        kebunRepository.unassignSupirFromAnyKebun(canonicalSupirId);
-        kebunRepository.assignSupir(replacementKebunCode, canonicalSupirId);
-    }
-
-    public KebunDetailResponse getKebunDetailByCode(String code) {
-        Kebun kebun = requireKebunByCode(code);
-        String mandorId = kebunRepository.findMandorIdByKebunCode(code).orElse(null);
-        List<String> supirIds = kebunRepository.findSupirIdsByKebunCode(code);
-        return new KebunDetailResponse(
-                kebun.getCode(),
-                kebun.getName(),
-                kebun.getLuas(),
-                kebun.getCoordinates(),
-                mandorId,
-                supirIds
-        );
-    }
-
-    public MandorKebunAssignmentResponse getMandorKebunAssignment(Long mandorId) {
-        Optional<Kebun> kebun = kebunRepository.findAssignedKebunByMandorId(String.valueOf(mandorId));
-
-        if (kebun.isEmpty()) {
-            return new MandorKebunAssignmentResponse(mandorId, null, null, null, false);
-        }
-
-        Kebun assignedKebun = kebun.get();
-        return new MandorKebunAssignmentResponse(
-                mandorId,
-                null,
-                assignedKebun.getCode(),
-                assignedKebun.getName(),
-                true
-        );
-    }
-
-    public SupirKebunAssignmentResponse getSupirKebunAssignment(Long supirId) {
-        Optional<Kebun> kebun = kebunRepository.findAssignedKebunBySupirId(String.valueOf(supirId));
-
-        if (kebun.isEmpty()) {
-            return new SupirKebunAssignmentResponse(supirId, null, null, null, false);
-        }
-
-        Kebun assignedKebun = kebun.get();
-        return new SupirKebunAssignmentResponse(
-                supirId,
-                null,
-                assignedKebun.getCode(),
-                assignedKebun.getName(),
-                true
-        );
-    }
-
-    private Kebun requireKebunByCode(String code) {
+    public Kebun getByCode(String code) {
         return kebunRepository.findByCode(code)
-                .orElseThrow(() -> new NoSuchElementException("Kebun not found with code: " + code));
+                .orElseThrow(() -> new NotFoundException("Kebun not found with code: " + code));
     }
 
-    private void requireDifferentKebun(String currentKebunCode, String replacementKebunCode) {
-        if (currentKebunCode.equals(replacementKebunCode)) {
-            throw new IllegalArgumentException(ERR_REASSIGN_TO_SAME_KEBUN);
+    public List<Kebun> search(String name, String code) {
+        return kebunRepository.search(name.trim(), code.trim());
+    }
+
+    public KebunDetailResponse getDetail(String code) {
+        Kebun kebun = getByCode(code);
+        return new KebunDetailResponse(
+                kebun.code(),
+                kebun.name(),
+                kebun.luas(),
+                kebun.coordinates(),
+                kebunRepository.findMandorId(code).orElse(null),
+                kebunRepository.findSupirIds(code));
+    }
+
+    /** Names live in the auth service, so the name filter can't be done in SQL. */
+    public List<SupirResponse> findSupir(String kebunCode, String name) {
+        getByCode(kebunCode);
+        String keyword = name.trim().toLowerCase();
+        return kebunRepository.findSupirIds(kebunCode).stream()
+                .map(authClient::findUser)
+                .flatMap(Optional::stream)
+                .filter(user -> user.nama() != null && user.nama().toLowerCase().contains(keyword))
+                .map(user -> new SupirResponse(String.valueOf(user.id()), user.nama()))
+                .toList();
+    }
+
+    public Optional<Kebun> findByMandor(Long mandorId) {
+        return kebunRepository.findByMandorId(mandorId.toString());
+    }
+
+    public Optional<Kebun> findBySupir(Long supirId) {
+        return kebunRepository.findBySupirId(supirId.toString());
+    }
+
+    @Transactional
+    public void assignMandor(String kebunCode, String rawMandorId) {
+        String mandorId = authClient.requireMandor(rawMandorId);
+        getByCode(kebunCode);
+        moveMandor(mandorId, kebunCode);
+    }
+
+    /** A mandor can't be removed without a new kebun, so unassigning is always a move. */
+    @Transactional
+    public void reassignMandor(String fromCode, String rawMandorId, String toCode) {
+        String mandorId = authClient.requireMandor(rawMandorId);
+        checkMove(fromCode, toCode);
+        if (!kebunRepository.findMandorId(fromCode).equals(Optional.of(mandorId))) {
+            throw new IllegalArgumentException("Mandor is not assigned to the source kebun");
         }
+        moveMandor(mandorId, toCode);
     }
 
-    private void ensureMandorAssignedToSourceKebun(String currentKebunCode, String mandorId) {
-        if (!kebunRepository.isMandorAssignedToKebun(currentKebunCode, mandorId)) {
-            throw new IllegalArgumentException(ERR_MANDOR_NOT_ASSIGNED_TO_SOURCE);
+    @Transactional
+    public void assignSupir(String kebunCode, String rawSupirId) {
+        String supirId = authClient.requireSupir(rawSupirId);
+        getByCode(kebunCode);
+        kebunRepository.assignSupir(kebunCode, supirId);
+    }
+
+    @Transactional
+    public void reassignSupir(String fromCode, String rawSupirId, String toCode) {
+        String supirId = authClient.requireSupir(rawSupirId);
+        checkMove(fromCode, toCode);
+        if (!kebunRepository.findSupirIds(fromCode).contains(supirId)) {
+            throw new IllegalArgumentException("Supir is not assigned to the source kebun");
         }
+        kebunRepository.assignSupir(toCode, supirId);
     }
 
-    private void ensureSupirAssignedToSourceKebun(String currentKebunCode, String supirId) {
-        if (!kebunRepository.isSupirAssignedToKebun(currentKebunCode, supirId)) {
-            throw new IllegalArgumentException(ERR_SUPIR_NOT_ASSIGNED_TO_SOURCE);
+    private void moveMandor(String mandorId, String kebunCode) {
+        kebunRepository.assignMandor(kebunCode, mandorId);
+        events.publishEvent(new MandorAssignedEvent(kebunCode, mandorId));
+    }
+
+    private void checkMove(String fromCode, String toCode) {
+        if (toCode == null || toCode.isBlank()) {
+            throw new IllegalArgumentException("Replacement kebun is required");
         }
-    }
-
-    private <T> T executeWithWriteLock(Supplier<T> action) {
-        writeLock.lock();
-        try {
-            return action.get();
-        } finally {
-            writeLock.unlock();
+        if (fromCode.equals(toCode)) {
+            throw new IllegalArgumentException("Replacement kebun must be different from current kebun");
         }
+        getByCode(fromCode);
+        getByCode(toCode);
     }
 
-    private <T> T executeWithGlobalWriteLock(Supplier<T> action) {
-        return executeWithWriteLock(() -> {
-            kebunRepository.acquireGlobalWriteLock();
-            return action.get();
-        });
+    private void rejectOverlap(Kebun kebun) {
+        for (Kebun other : kebunRepository.findAllExcept(kebun.code())) {
+            if (kebun.overlaps(other)) {
+                throw new ConflictException("Kebun coordinates overlap with kebun " + other.code());
+            }
+        }
     }
 }

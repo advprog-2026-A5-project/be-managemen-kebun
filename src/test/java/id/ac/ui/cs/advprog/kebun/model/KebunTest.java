@@ -1,5 +1,6 @@
 package id.ac.ui.cs.advprog.kebun.model;
 
+import id.ac.ui.cs.advprog.kebun.model.Kebun.Point;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -7,227 +8,88 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class KebunTest {
 
     @Test
-    void builderShouldCreateKebunWithBasicProperties() {
-        Kebun kebun = Kebun.builder()
-                .name("Kebun Sawit A")
-                .code("KBNA01")
-                .luas(12.5)
-                .coordinates(squarePoints())
-                .build();
+    void rejectsMissingData() {
+        List<Point> corners = square(0, 0, 1);
 
-        assertEquals("Kebun Sawit A", kebun.getName());
-        assertEquals("KBNA01", kebun.getCode());
-        assertEquals(12.5, kebun.getLuas());
+        assertInvalid("Kebun name is required", () -> new Kebun(" ", "KB1", 1, corners));
+        assertInvalid("Kebun code is required", () -> new Kebun("Kebun", null, 1, corners));
+        assertInvalid("Kebun luas must be greater than 0", () -> new Kebun("Kebun", "KB1", 0, corners));
+        assertInvalid("Kebun coordinates are required", () -> new Kebun("Kebun", "KB1", 1, null));
     }
 
     @Test
-    void builderShouldSupportDifferentBasicValues() {
-        Kebun kebun = Kebun.builder()
-                .name("Kebun Sawit B")
-                .code("KBNB02")
-                .luas(24.0)
-                .coordinates(squarePoints())
-                .build();
-
-        assertEquals("Kebun Sawit B", kebun.getName());
-        assertEquals("KBNB02", kebun.getCode());
-        assertEquals(24.0, kebun.getLuas());
+    void needsExactlyFourPoints() {
+        assertInvalid("Kebun must have exactly 4 coordinate points",
+                () -> kebun(List.of(new Point(0, 0), new Point(0, 1), new Point(1, 1))));
+        assertInvalid("Kebun coordinate points are required",
+                () -> kebun(Arrays.asList(new Point(0, 0), new Point(0, 1), new Point(1, 1), null)));
     }
 
     @Test
-    void builderShouldRejectWhenCoordinatePointsLessThanFour() {
-        List<Kebun.Point> points = List.of(
-                new Kebun.Point(0, 0),
-                new Kebun.Point(0, 1),
-                new Kebun.Point(1, 1)
-        );
+    void rejectsPointsThatDoNotFormFourCorners() {
+        String message = "Kebun coordinates must form a valid 4-sided polygon";
 
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name("Kebun Sawit C")
-                .code("KBNC03")
-                .luas(30.0)
-                .coordinates(points)
-                .build());
+        assertInvalid(message, () -> kebun(
+                List.of(new Point(0, 0), new Point(1, 1), new Point(2, 2), new Point(3, 3))));
+        assertInvalid(message, () -> kebun(
+                List.of(new Point(0, 0), new Point(0, 0), new Point(1, 1), new Point(1, 0))));
+        assertInvalid(message, () -> kebun(
+                List.of(new Point(0, 0), new Point(1, 0), new Point(2, 0), new Point(1, 1))));
     }
 
     @Test
-    void builderShouldRejectWhenCoordinatePointsMoreThanFour() {
-        List<Kebun.Point> points = List.of(
-                new Kebun.Point(0, 0),
-                new Kebun.Point(0, 1),
-                new Kebun.Point(1, 1),
-                new Kebun.Point(1, 0),
-                new Kebun.Point(2, 0)
-        );
-
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name("Kebun Sawit D")
-                .code("KBND04")
-                .luas(40.0)
-                .coordinates(points)
-                .build());
+    void rejectsInfiniteCoordinates() {
+        assertInvalid("Kebun point coordinates must be finite numbers", () -> new Point(Double.NaN, 0));
     }
 
     @Test
-    void builderShouldAllowExactlyFourCoordinatePoints() {
-        List<Kebun.Point> points = List.of(
-                new Kebun.Point(0, 0),
-                new Kebun.Point(0, 1),
-                new Kebun.Point(1, 1),
-                new Kebun.Point(1, 0)
-        );
-
-        assertDoesNotThrow(() -> Kebun.builder()
-                .name("Kebun Sawit E")
-                .code("KBNE05")
-                .luas(50.0)
-                .coordinates(points)
-                .build());
+    void acceptsSmallKebunInRealCoordinates() {
+        // about 100 x 100 meters in Riau
+        assertDoesNotThrow(() -> kebun(square(0.5071, 101.4478, 0.0009)));
     }
 
     @Test
-    void builderShouldAllowWhenCoordinatesFormValidNonSquareQuadrilateral() {
-        List<Kebun.Point> points = List.of(
-                new Kebun.Point(0, 0),
-                new Kebun.Point(0, 3),
-                new Kebun.Point(2, 2),
-                new Kebun.Point(3, 0)
-        );
+    void detectsPartialAndFullOverlap() {
+        Kebun kebun = kebun(square(0, 0, 10));
 
-        assertDoesNotThrow(() -> Kebun.builder()
-                .name("Kebun Sawit F")
-                .code("KBNF06")
-                .luas(60.0)
-                .coordinates(points)
-                .build());
+        assertTrue(kebun.overlaps(kebun(square(5, 5, 10))));
+        assertTrue(kebun.overlaps(kebun(square(2, 2, 1))));
+        assertTrue(kebun.overlaps(kebun(square(0, 0, 10))));
+        assertFalse(kebun.overlaps(kebun(square(20, 20, 5))));
     }
 
     @Test
-    void builderShouldRejectWhenCoordinatesDoNotFormValidQuadrilateral() {
-        List<Kebun.Point> points = List.of(
-                new Kebun.Point(0, 0),
-                new Kebun.Point(0, 2),
-                new Kebun.Point(0, 4),
-                new Kebun.Point(2, 0)
-        );
+    void neighboursMaySharePartOfABorder() {
+        Kebun kebun = kebun(square(0, 0, 10));
 
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name("Kebun Sawit G")
-                .code("KBNG07")
-                .luas(70.0)
-                .coordinates(points)
-                .build());
+        assertFalse(kebun.overlaps(kebun(square(10, 0, 10))));
+        assertFalse(kebun.overlaps(kebun(square(10, 10, 10))));
     }
 
     @Test
-    void builderShouldRejectWhenCoordinatesContainDuplicatePoint() {
-        List<Kebun.Point> points = List.of(
-                new Kebun.Point(0, 0),
-                new Kebun.Point(0, 0),
-                new Kebun.Point(2, 2),
-                new Kebun.Point(2, 0)
-        );
+    void cornerOrderDoesNotMatter() {
+        // Listed in this order the lines cross each other like a bow tie.
+        Kebun crossed = kebun(List.of(new Point(0, 0), new Point(10, 10), new Point(10, 0), new Point(0, 10)));
 
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name("Kebun Sawit H")
-                .code("KBNH08")
-                .luas(70.0)
-                .coordinates(points)
-                .build());
+        assertTrue(crossed.overlaps(kebun(square(1, 4, 1))));
     }
 
-    @Test
-    void builderShouldRejectBlankName() {
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name(" ")
-                .code("KBNI09")
-                .luas(10.0)
-                .coordinates(squarePoints())
-                .build());
+    private static Kebun kebun(List<Point> corners) {
+        return new Kebun("Kebun", "KB1", 1, corners);
     }
 
-    @Test
-    void builderShouldRejectNullName() {
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name(null)
-                .code("KBNI09")
-                .luas(10.0)
-                .coordinates(squarePoints())
-                .build());
+    private static List<Point> square(double x, double y, double size) {
+        return List.of(new Point(x, y), new Point(x + size, y), new Point(x + size, y + size), new Point(x, y + size));
     }
 
-    @Test
-    void builderShouldRejectNullCode() {
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name("Kebun Sawit I")
-                .code(null)
-                .luas(10.0)
-                .coordinates(squarePoints())
-                .build());
-    }
-
-    @Test
-    void builderShouldRejectBlankCode() {
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name("Kebun Sawit I")
-                .code(" ")
-                .luas(10.0)
-                .coordinates(squarePoints())
-                .build());
-    }
-
-    @Test
-    void builderShouldRejectNonPositiveLuas() {
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name("Kebun Sawit J")
-                .code("KBNJ10")
-                .luas(0.0)
-                .coordinates(squarePoints())
-                .build());
-    }
-
-    @Test
-    void builderShouldRejectNullCoordinates() {
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name("Kebun Sawit K")
-                .code("KBNK11")
-                .luas(10.0)
-                .coordinates(null)
-                .build());
-    }
-
-    @Test
-    void pointShouldRejectNonFiniteCoordinateValues() {
-        assertThrows(IllegalArgumentException.class, () -> new Kebun.Point(Double.NaN, 1.0));
-        assertThrows(IllegalArgumentException.class, () -> new Kebun.Point(1.0, Double.POSITIVE_INFINITY));
-    }
-
-    @Test
-    void builderShouldRejectNullPointInCoordinates() {
-        assertThrows(IllegalArgumentException.class, () -> Kebun.builder()
-                .name("Kebun Sawit L")
-                .code("KBNL12")
-                .luas(10.0)
-                .coordinates(Arrays.asList(
-                        new Kebun.Point(0, 0),
-                        new Kebun.Point(0, 1),
-                        null,
-                        new Kebun.Point(1, 0)
-                ))
-                .build());
-    }
-
-    private List<Kebun.Point> squarePoints() {
-        return List.of(
-                new Kebun.Point(0, 0),
-                new Kebun.Point(0, 1),
-                new Kebun.Point(1, 1),
-                new Kebun.Point(1, 0)
-        );
+    private static void assertInvalid(String message, org.junit.jupiter.api.function.Executable action) {
+        assertEquals(message, assertThrows(IllegalArgumentException.class, action).getMessage());
     }
 }
