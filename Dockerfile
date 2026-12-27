@@ -12,6 +12,6 @@ COPY src src
 
 RUN ./gradlew --no-daemon bootJar
 
-EXPOSE 8080
+EXPOSE 8081
 
 ENTRYPOINT ["java", "-jar", "build/libs/be-management-kebun-0.0.1-SNAPSHOT.jar"]
